@@ -24,8 +24,32 @@ jobs:
         uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
       - name: Install Android SDK platform
         run: sdkmanager 'platforms;android-37.0' 'build-tools;37.0.0'
-      - name: Run unit tests and build APK
-        run: ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleRelease
+      - name: Check that release signing fails closed without credentials
+        run: |
+          set -euo pipefail
+          if ./gradlew --no-daemon --no-configuration-cache :app:requireWallhueReleaseSigning > /tmp/signing-guard.log 2>&1; then
+            echo 'Signing guard unexpectedly succeeded without credentials.' >&2
+            exit 1
+          fi
+          grep -q 'Release signing requires WALLHUE_RELEASE_KEYSTORE' /tmp/signing-guard.log
+          ./gradlew --no-daemon --no-configuration-cache :app:assembleRelease --dry-run > /tmp/release-task-graph.log
+          grep -q ':app:requireWallhueReleaseSigning' /tmp/release-task-graph.log
+          echo 'Unsigned and debug-signed release fallback is disabled.'
+      - name: Run unit tests and build signed APK
+        env:
+          WALLHUE_RELEASE_KEYSTORE_B64: ${{ secrets.WALLHUE_RELEASE_KEYSTORE_B64 }}
+          WALLHUE_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.WALLHUE_RELEASE_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$WALLHUE_RELEASE_KEYSTORE_B64"
+          test -n "$WALLHUE_RELEASE_KEYSTORE_PASSWORD"
+          umask 077
+          keyfile=$(mktemp "$RUNNER_TEMP/wallhue-release-XXXXXX.p12")
+          trap 'rm -f "$keyfile"' EXIT
+          printf '%s' "$WALLHUE_RELEASE_KEYSTORE_B64" | base64 --decode > "$keyfile"
+          export WALLHUE_RELEASE_KEYSTORE="$keyfile"
+          unset WALLHUE_RELEASE_KEYSTORE_B64
+          ./gradlew --no-daemon --no-configuration-cache :app:testDebugUnitTest :app:assembleRelease
       - name: Compare signing certificates with published release
         run: |
           set -euo pipefail
@@ -39,12 +63,15 @@ jobs:
           previous=$(grep 'certificate SHA-256 digest:' verification/previous-cert.txt)
           current=$(grep 'certificate SHA-256 digest:' verification/current-cert.txt)
           echo "$previous"; echo "$current"
-          if [[ "$previous" != "$current" ]]; then
-            echo '::warning::CI APK uses a different signing certificate. Do not publish as an in-place update.'
-            echo 'Signing certificate mismatch: original signing key required.' > verification/signing-status.txt
-          else
-            echo 'Matching signing certificate.' > verification/signing-status.txt
+          expected='ac5c1a556b6a9e167866e94d2a2d572994920072aee4887a2cab579755e5dd20'
+          actual=$(sed -n 's/^.*certificate SHA-256 digest: //p' verification/current-cert.txt)
+          test "$actual" = "$expected" || { echo 'Unexpected release signing certificate. Do not publish.' >&2; exit 1; }
+          if [[ "$previous" == "$current" ]]; then
+            echo 'Unexpected old signing key. Review signing configuration.' >&2
+            exit 1
           fi
+          echo 'Verified dedicated Wallhue release certificate. v1.0.1 uses a different signer; fresh installation is required.' > verification/signing-status.txt
+          sha256sum app/build/outputs/apk/release/app-release.apk | tee verification/apk-sha256.txt
       - name: Check lint against released v1.0.1
         run: |
           set -euo pipefail
@@ -89,6 +116,24 @@ jobs:
           print('No new lint diagnostics. Existing v1.0.1 diagnostics are preserved in the reports.')
           PYCODE
           echo "Original lint exit: $baseline_status; current lint exit: $current_status"
+      - name: Enable emulator hardware acceleration when available
+        run: |
+          if test -c /dev/kvm; then sudo chmod 666 /dev/kvm; fi
+      - name: Fresh-install and native launch smoke test
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2, used by Android platform samples
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          emulator-boot-timeout: 600
+          script: bash .github/scripts/smoke-install.sh
+      - name: Upload smoke-test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wallhue-fresh-install-smoke
+          path: verification/smoke-*
+          if-no-files-found: ignore
       - name: Upload lint reports
         if: always()
         uses: actions/upload-artifact@v4
@@ -110,10 +155,16 @@ jobs:
           name: wallhue-test-results
           path: app/build/test-results/testDebugUnitTest/*.xml
           if-no-files-found: ignore
-      - name: Upload verification APK (CI signing key; not for upgrades)
-        if: always()
+      - name: Package the verified release
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/release/app-release.apk dist/Wallhue-v1.0.2.apk
+          (cd dist && sha256sum Wallhue-v1.0.2.apk > SHA256SUMS.txt)
+      - name: Upload verified release APK
         uses: actions/upload-artifact@v4
         with:
-          name: wallhue-ci-apk
-          path: app/build/outputs/apk/release/*.apk
-          if-no-files-found: ignore
+          name: wallhue-v1.0.2-signed-apk
+          path: |
+            dist/Wallhue-v1.0.2.apk
+            dist/SHA256SUMS.txt
+          if-no-files-found: error

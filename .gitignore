@@ -4,3 +4,10 @@ app/build/
 local.properties
 .idea/
 *.iml
+
+# Signing credentials
+*.jks
+*.keystore
+*.p12
+*.pfx
+.env

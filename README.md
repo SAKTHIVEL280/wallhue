@@ -55,10 +55,19 @@ the full tonal palette. That's the same mechanism the stock wallpaper picker use
 - Android 14 or newer (tested on Samsung Galaxy S25, One UI on Android 17)
 - Shizuku **or** adb, once
 
+## Upgrading from v1.0.1
+Version 1.0.2 introduces a dedicated signing key for future releases. Android will not install it over v1.0.1 because the earlier debug signing key is no longer available.
+
+If you use v1.0.1, keep a copy of your wallpaper image and any settings you want to remember. If you want to preserve the original color reset behavior, use **Reset app colors** in v1.0.1 before uninstalling, since uninstalling removes its saved original-color setting. Uninstall v1.0.1 only when you are ready, install v1.0.2, and grant the setup permission again. Fresh installations do not require this migration. You can also continue using v1.0.1 if you prefer not to reinstall yet.
+
+The dedicated release signing certificate SHA-256 fingerprint is `ac5c1a556b6a9e167866e94d2a2d572994920072aee4887a2cab579755e5dd20`. Future releases must use this same key.
+
 ## Build
+For local development and testing:
 ```
-./gradlew assembleRelease
+./gradlew testDebugUnitTest assembleDebug
 ```
+The official release workflow uses a dedicated PKCS12 signing key stored in restricted GitHub Actions secrets. Release packaging requires the `WALLHUE_RELEASE_KEYSTORE` (path to the PKCS12 file) and `WALLHUE_RELEASE_KEYSTORE_PASSWORD` environment variables; no unsigned or debug-signed release fallback is permitted. Never commit or share signing credentials.
 
 ## License
 MIT
