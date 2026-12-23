@@ -61,11 +61,12 @@ jobs:
           cp app/build/reports/lint-results-release.xml verification/lint-current.xml
           python3 - <<'PYCODE'
           from collections import Counter
+          import os
           import xml.etree.ElementTree as ET
-          def read_issues(path):
+          def read_issues(path, project_root):
               root = ET.parse(path).getroot()
               def normalize(file):
-                  return 'app/' + file.split('/app/', 1)[-1] if '/app/' in file else file
+                  return file.removeprefix(project_root.rstrip('/') + '/')
               issues = Counter()
               for item in root.findall('issue'):
                   location = item.find('location')
@@ -73,8 +74,8 @@ jobs:
                   key = (item.get('severity', ''), item.get('id', ''), item.get('message', ''), file, item.get('errorLine1', '').strip())
                   issues[key] += 1
               return issues
-          before = read_issues('verification/lint-v1.0.1.xml')
-          after = read_issues('verification/lint-current.xml')
+          before = read_issues('verification/lint-v1.0.1.xml', os.environ['RUNNER_TEMP'] + '/wallhue-baseline')
+          after = read_issues('verification/lint-current.xml', os.environ['GITHUB_WORKSPACE'])
           def counts(issues):
               totals = Counter()
               for key, count in issues.items(): totals[key[0]] += count
