@@ -18,10 +18,38 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - name: Set up Android SDK tools
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
       - name: Install Android SDK platform
         run: sdkmanager 'platforms;android-37'
       - name: Run unit tests, lint and compile
         run: ./gradlew --no-daemon :app:testDebugUnitTest :app:lintRelease :app:assembleRelease
+      - name: Compare signing certificates with published release
+        run: |
+          set -euo pipefail
+          mkdir -p verification
+          apksigner=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)
+          test -x "$apksigner"
+          curl --fail --location --retry 2 --output verification/previous.apk https://github.com/SAKTHIVEL280/wallhue/releases/download/v1.0.1/Wallhue-v1.0.1.apk
+          echo '369f58308f078992ee3b1815149f4af681caed0fca6eb75ee171e74384831262  verification/previous.apk' | sha256sum --check
+          "$apksigner" verify --print-certs verification/previous.apk > verification/previous-cert.txt
+          "$apksigner" verify --print-certs app/build/outputs/apk/release/app-release.apk > verification/current-cert.txt
+          previous=$(grep 'certificate SHA-256 digest:' verification/previous-cert.txt)
+          current=$(grep 'certificate SHA-256 digest:' verification/current-cert.txt)
+          echo "$previous"; echo "$current"
+          if [[ "$previous" != "$current" ]]; then
+            echo '::warning::CI APK uses a different signing certificate. Do not publish as an in-place update.'
+            echo 'Signing certificate mismatch: original signing key required.' > verification/signing-status.txt
+          else
+            echo 'Matching signing certificate.' > verification/signing-status.txt
+          fi
+      - name: Upload signing report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wallhue-signing-report
+          path: verification/*.txt
+          if-no-files-found: ignore
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@v4
