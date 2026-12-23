@@ -1,0 +1,37 @@
+name: Android verification
+
+on:
+  push:
+    branches: [main, 'fix/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Android SDK platform
+        run: sdkmanager 'platforms;android-37'
+      - name: Run unit tests, lint and compile
+        run: ./gradlew --no-daemon :app:testDebugUnitTest :app:lintRelease :app:assembleRelease
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wallhue-test-results
+          path: app/build/test-results/testDebugUnitTest/*.xml
+          if-no-files-found: ignore
+      - name: Upload verification APK (CI signing key; not for upgrades)
+        uses: actions/upload-artifact@v4
+        with:
+          name: wallhue-ci-apk
+          path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: error

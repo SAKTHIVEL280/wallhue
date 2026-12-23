@@ -11,8 +11,8 @@ android {
         applicationId = "dev.fl3xy.wallhue"
         minSdk = 34
         targetSdk = 37
-        versionCode = 2
-        versionName = "1.0.1"
+        versionCode = 3
+        versionName = "1.0.2"
     }
     buildTypes {
         release {
@@ -37,6 +37,7 @@ kotlin {
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
     implementation(platform(libs.compose.bom))
     implementation(libs.material3)
     implementation(libs.icons)

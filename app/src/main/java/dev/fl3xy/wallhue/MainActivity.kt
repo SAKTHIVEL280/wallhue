@@ -216,7 +216,9 @@ private fun App() {
     var bitmap by remember { mutableStateOf<Bitmap?>(null) }
     var seeds by remember { mutableStateOf(listOf(0xFF4F90ED.toInt())) }
     var selected by remember { mutableIntStateOf(0) }
-    var target by remember { mutableIntStateOf(2) } // 0 home, 1 lock, 2 both
+    var target by remember { mutableStateOf(WallpaperTarget.Both) }
+    var mode by remember { mutableStateOf(ApplyMode.WallpaperAndColors) }
+    var loadingImage by remember { mutableStateOf(false) }
     var applyState by remember { mutableStateOf(ApplyState.Idle) }
     var error by remember { mutableStateOf<String?>(null) }
     val (shiz, onShizuku) = rememberShizukuState()
@@ -230,42 +232,61 @@ private fun App() {
     val seed = seeds.getOrElse(selected) { seeds.first() }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri: Uri? ->
-        uri ?: return@rememberLauncherForActivityResult
+        if (uri == null || loadingImage || applyState == ApplyState.Working) return@rememberLauncherForActivityResult
+        loadingImage = true
+        error = null
         scope.launch {
-            val bmp = withContext(Dispatchers.IO) {
-                ImageDecoder.decodeBitmap(ImageDecoder.createSource(context.contentResolver, uri)) { d, _, _ ->
-                    d.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            try {
+                val bmp = withContext(Dispatchers.IO) {
+                    ImageDecoder.decodeBitmap(ImageDecoder.createSource(context.contentResolver, uri)) { d, _, _ ->
+                        d.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                    }
                 }
+                val found = withContext(Dispatchers.Default) { ThemeEngine.seeds(bmp) }
+                bitmap = bmp; seeds = found.ifEmpty { seeds }; selected = 0; applyState = ApplyState.Idle
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                error = e.message ?: "Couldn't load image"
+            } finally {
+                loadingImage = false
             }
-            val found = withContext(Dispatchers.Default) { ThemeEngine.seeds(bmp) }
-            bitmap = bmp; seeds = found.ifEmpty { seeds }; selected = 0; applyState = ApplyState.Idle
         }
     }
 
     MaterialExpressiveTheme(colorScheme = schemeFor(seed, dark).animated(), motionScheme = MotionScheme.expressive()) {
         val applyAction: () -> Unit = {
             val bmp = bitmap
-            if (bmp != null) {
+            if (bmp != null && granted && !loadingImage && applyState != ApplyState.Working) {
+                val chosenMode = mode
+                val chosenTarget = target
+                val chosenSeed = seed
                 applyState = ApplyState.Working; error = null
                 scope.launch {
                     val r = withContext(Dispatchers.IO) {
                         runCatching {
-                            val flags = when (target) {
-                                0 -> WallpaperManager.FLAG_SYSTEM
-                                1 -> WallpaperManager.FLAG_LOCK
-                                else -> WallpaperManager.FLAG_SYSTEM or WallpaperManager.FLAG_LOCK
-                            }
-                            ThemeEngine.setWallpaper(context, bmp, flags)
-                            ThemeEngine.applyColors(context, seed)
+                            applySelection(chosenMode, chosenTarget, setWallpaper = { wallpaperTarget ->
+                                val flags = when (wallpaperTarget) {
+                                    WallpaperTarget.Home -> WallpaperManager.FLAG_SYSTEM
+                                    WallpaperTarget.Lock -> WallpaperManager.FLAG_LOCK
+                                    WallpaperTarget.Both -> WallpaperManager.FLAG_SYSTEM or WallpaperManager.FLAG_LOCK
+                                }
+                                ThemeEngine.setWallpaper(context, bmp, flags)
+                            }) { ThemeEngine.applyColors(context, chosenSeed) }
                         }
                     }
                     applyState = if (r.isSuccess) ApplyState.Done else ApplyState.Failed
                     error = r.exceptionOrNull()?.let { (it.cause ?: it).message ?: it.javaClass.simpleName }
-                    if (r.isSuccess) snackbar.showSnackbar("Done. Reopen Google apps to see the new colors.")
+                    if (r.isSuccess) snackbar.showSnackbar(
+                        if (chosenMode == ApplyMode.ColorsOnly) "Colors applied. Wallpaper unchanged."
+                        else "Done. Reopen Google apps to see the new colors."
+                    )
                 }
             }
         }
-        val pick = { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
+        val controlsEnabled = !loadingImage && applyState != ApplyState.Working
+        val pick: () -> Unit = {
+            if (!loadingImage && applyState != ApplyState.Working) picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+        }
         Scaffold(
             snackbarHost = { SnackbarHost(snackbar) },
             containerColor = MaterialTheme.colorScheme.surface,
@@ -278,7 +299,7 @@ private fun App() {
                     AnimatedVisibility(error != null) {
                         Text(error.orEmpty(), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                     }
-                    ApplyButton(applyState, bitmap != null && granted && applyState != ApplyState.Working, applyAction)
+                    ApplyButton(applyState, mode, bitmap != null && granted && controlsEnabled, applyAction)
                 }
             },
         ) { pad ->
@@ -288,26 +309,57 @@ private fun App() {
                     .padding(horizontal = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(20.dp),
             ) {
-                Header(granted, onStatus = { showInfo = true }, onReset = { showReset = true })
+                Header(granted, controlsEnabled, onStatus = { showInfo = true }, onReset = { if (!loadingImage && applyState != ApplyState.Working) showReset = true })
                 AnimatedVisibility(!granted, enter = fadeIn() + expandVertically(), exit = fadeOut() + shrinkVertically()) {
                     SetupCard { showInfo = true }
                 }
-                Preview(bitmap, pick)
+                Preview(bitmap, controlsEnabled, pick)
                 AnimatedVisibility(bitmap != null, enter = fadeIn() + expandVertically(), exit = fadeOut() + shrinkVertically()) {
                     Column(verticalArrangement = Arrangement.spacedBy(20.dp)) {
                         Section("Colors from wallpaper") {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                seeds.forEachIndexed { i, c -> SeedDot(Color(c), i == selected) { selected = i; applyState = ApplyState.Idle } }
+                                seeds.forEachIndexed { i, c -> SeedDot(Color(c), i == selected, controlsEnabled) {
+                                    if (!loadingImage && applyState != ApplyState.Working) {
+                                        selected = i; applyState = ApplyState.Idle; error = null
+                                    }
+                                } }
                             }
                         }
                         Section("Palette") { PaletteStrip(seed, dark) }
-                        Section("Set wallpaper on") {
+                        Section("Apply") {
                             SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-                                listOf("Home", "Lock", "Both").forEachIndexed { i, label ->
+                                ApplyMode.entries.forEachIndexed { i, option ->
                                     SegmentedButton(
-                                        selected = target == i, onClick = { target = i },
-                                        shape = SegmentedButtonDefaults.itemShape(i, 3),
-                                    ) { Text(label) }
+                                        selected = mode == option, enabled = controlsEnabled,
+                                        onClick = {
+                                            if (!loadingImage && applyState != ApplyState.Working) {
+                                                mode = option; applyState = ApplyState.Idle; error = null
+                                            }
+                                        },
+                                        shape = SegmentedButtonDefaults.itemShape(i, 2),
+                                    ) { Text(if (option == ApplyMode.ColorsOnly) "Colors only" else "Wallpaper & colors") }
+                                }
+                            }
+                            if (mode == ApplyMode.ColorsOnly) {
+                                Text("Keeps your current home and lock screen wallpapers.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                        AnimatedVisibility(mode == ApplyMode.WallpaperAndColors) {
+                            Section("Set wallpaper on") {
+                                SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                                    WallpaperTarget.entries.forEachIndexed { i, option ->
+                                        SegmentedButton(
+                                            selected = target == option, enabled = controlsEnabled,
+                                            onClick = {
+                                                if (!loadingImage && applyState != ApplyState.Working) {
+                                                    target = option; applyState = ApplyState.Idle; error = null
+                                                }
+                                            },
+                                            shape = SegmentedButtonDefaults.itemShape(i, 3),
+                                        ) { Text(option.label) }
+                                    }
                                 }
                             }
                         }
@@ -381,8 +433,9 @@ private fun App() {
             title = { Text("Reset app colors?") },
             text = { Text("Removes Wallhue's colors so Google apps go back to the system default. Your wallpaper stays.") },
             confirmButton = {
-                Button(onClick = {
+                Button(enabled = !loadingImage && applyState != ApplyState.Working, onClick = {
                     showReset = false
+                    applyState = ApplyState.Working; error = null
                     scope.launch {
                         val r = withContext(Dispatchers.IO) { runCatching { ThemeEngine.resetColors(context) } }
                         error = r.exceptionOrNull()?.let { (it.cause ?: it).message ?: it.javaClass.simpleName }
@@ -401,14 +454,14 @@ private fun App() {
 }
 
 @Composable
-private fun Header(ready: Boolean, onStatus: () -> Unit, onReset: () -> Unit) {
+private fun Header(ready: Boolean, controlsEnabled: Boolean, onStatus: () -> Unit, onReset: () -> Unit) {
     Row(Modifier.fillMaxWidth().padding(top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text("Wallhue", style = MaterialTheme.typography.displaySmall, fontWeight = FontWeight.Bold)
             Text("Wallpaper colors for stock apps", style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        FilledTonalIconButton(onClick = onReset, enabled = ready) {
+        FilledTonalIconButton(onClick = onReset, enabled = ready && controlsEnabled) {
             Icon(Icons.Rounded.Restore, "Reset app colors")
         }
     }
@@ -448,9 +501,9 @@ private fun SetupCard(onClick: () -> Unit) {
 }
 
 @Composable
-private fun Preview(bitmap: Bitmap?, onPick: () -> Unit) {
+private fun Preview(bitmap: Bitmap?, enabled: Boolean, onPick: () -> Unit) {
     Card(
-        onClick = onPick,
+        onClick = onPick, enabled = enabled,
         shape = RoundedCornerShape(36.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
         modifier = Modifier.fillMaxWidth().aspectRatio(0.8f),
@@ -477,7 +530,7 @@ private fun Preview(bitmap: Bitmap?, onPick: () -> Unit) {
             } else {
                 Box {
                     Image(bmp.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-                    FilledTonalButton(onClick = onPick, modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp)) {
+                    FilledTonalButton(onClick = onPick, enabled = enabled, modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp)) {
                         Icon(Icons.Rounded.AddPhotoAlternate, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("Change")
                     }
                 }
@@ -487,14 +540,14 @@ private fun Preview(bitmap: Bitmap?, onPick: () -> Unit) {
 }
 
 @Composable
-private fun SeedDot(color: Color, selected: Boolean, onClick: () -> Unit) {
+private fun SeedDot(color: Color, selected: Boolean, enabled: Boolean, onClick: () -> Unit) {
     val size by animateDpAsState(if (selected) 64.dp else 52.dp, spring(dampingRatio = 0.4f, stiffness = 380f), label = "s")
     val spin by animateFloatAsState(if (selected) 45f else 0f, spring(dampingRatio = 0.5f, stiffness = 120f), label = "r")
     val shape = if (selected) MaterialShapes.Cookie9Sided.toShape() else CircleShape
     Box(Modifier.size(68.dp), contentAlignment = Alignment.Center) {
         Box(
             Modifier.size(size).graphicsLayer { rotationZ = spin }.clip(shape).background(color)
-                .clickable(onClick = onClick),
+                .clickable(enabled = enabled, onClick = onClick),
             contentAlignment = Alignment.Center,
         ) {
             AnimatedVisibility(selected, enter = scaleIn() + fadeIn(), exit = scaleOut() + fadeOut()) {
@@ -523,17 +576,20 @@ private fun PaletteStrip(seed: Int, dark: Boolean) {
 }
 
 @Composable
-private fun ApplyButton(state: ApplyState, enabled: Boolean, onClick: () -> Unit) {
+private fun ApplyButton(state: ApplyState, mode: ApplyMode, enabled: Boolean, onClick: () -> Unit) {
     val width by animateDpAsState(
         if (state == ApplyState.Working) 120.dp else 1000.dp, spring(dampingRatio = 0.6f, stiffness = 300f), label = "w",
     )
     Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
         Button(
-            onClick = onClick, enabled = enabled || state == ApplyState.Working,
+            onClick = onClick, enabled = enabled,
             modifier = Modifier.height(64.dp).widthIn(max = width).fillMaxWidth(),
             shape = RoundedCornerShape(if (state == ApplyState.Working) 32.dp else 20.dp),
             colors = if (state == ApplyState.Failed) ButtonDefaults.buttonColors(
                 containerColor = MaterialTheme.colorScheme.error,
+            ) else if (state == ApplyState.Working) ButtonDefaults.buttonColors(
+                disabledContainerColor = MaterialTheme.colorScheme.primary,
+                disabledContentColor = MaterialTheme.colorScheme.onPrimary,
             ) else ButtonDefaults.buttonColors(),
         ) {
             AnimatedContent(
@@ -551,7 +607,7 @@ private fun ApplyButton(state: ApplyState, enabled: Boolean, onClick: () -> Unit
                     }
                     ApplyState.Idle -> Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Rounded.AutoAwesome, null); Spacer(Modifier.width(8.dp))
-                        Text("Apply wallpaper & colors", style = MaterialTheme.typography.titleMedium)
+                        Text(mode.buttonLabel, style = MaterialTheme.typography.titleMedium)
                     }
                 }
             }
